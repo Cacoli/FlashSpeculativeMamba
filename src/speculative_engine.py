@@ -61,6 +61,28 @@ class SpeculativeGenerationResult:
     round_history: List[RoundRecord] = field(default_factory=list)
 
 
+def _validate_tokenizer_parity(draft_model: DraftModel, target_model: TargetModel) -> None:
+    """Verify draft and target tokenizers match loudly at startup per SPEC.md."""
+    d_tok = draft_model.tokenizer
+    t_tok = target_model.tokenizer
+    if len(d_tok) != len(t_tok):
+        raise ValueError(f"Tokenizer vocab size mismatch: draft={len(d_tok)} vs target={len(t_tok)}")
+    if d_tok.eos_token_id != t_tok.eos_token_id:
+        raise ValueError(
+            f"Tokenizer EOS ID mismatch: draft={d_tok.eos_token_id} vs target={t_tok.eos_token_id}"
+        )
+    if d_tok.bos_token_id != t_tok.bos_token_id:
+        raise ValueError(
+            f"Tokenizer BOS ID mismatch: draft={d_tok.bos_token_id} vs target={t_tok.bos_token_id}"
+        )
+    if d_tok.pad_token_id != t_tok.pad_token_id:
+        raise ValueError(
+            f"Tokenizer PAD ID mismatch: draft={d_tok.pad_token_id} vs target={t_tok.pad_token_id}"
+        )
+    if d_tok.get_vocab() != t_tok.get_vocab():
+        raise ValueError("Tokenizer vocabulary mapping differs between draft and target models")
+
+
 class SpeculativeEngine:
     """Cached Mamba speculative decoding engine."""
 
@@ -71,14 +93,15 @@ class SpeculativeEngine:
         k: int = 4,
         use_fast_multitoken: bool = True,
     ) -> None:
+        if k < 1:
+            raise ValueError(f"k must be >= 1, got {k}")
+        _validate_tokenizer_parity(draft_model, target_model)
+
         self.draft_model = draft_model
         self.target_model = target_model
         self.k = k
         self.use_fast_multitoken = use_fast_multitoken
         self.tokenizer = target_model.tokenizer
-
-        # Configure target verifier mode
-        self.target_model.verifier.use_fast_multitoken = self.use_fast_multitoken
 
     def generate(
         self,
@@ -98,9 +121,24 @@ class SpeculativeEngine:
         Returns:
             SpeculativeGenerationResult containing tokens, speed, and acceptance metrics.
         """
+        if max_new_tokens < 0:
+            raise ValueError(f"max_new_tokens must be >= 0, got {max_new_tokens}")
         active_k = k if k is not None else self.k
         if active_k < 1:
             raise ValueError(f"k must be >= 1, got {active_k}")
+
+        if max_new_tokens == 0:
+            return SpeculativeGenerationResult(
+                token_ids=[],
+                text="",
+                acceptance_rate=0.0,
+                mean_accepted_per_round=0.0,
+                total_drafted_tokens=0,
+                total_accepted_tokens=0,
+                num_rounds=0,
+                elapsed_time_sec=0.0,
+                tokens_per_sec=0.0,
+            )
 
         if eos_token_id is None:
             eos_token_id = self.tokenizer.eos_token_id
@@ -112,7 +150,8 @@ class SpeculativeEngine:
         # Step 1: Prefill both models
         p_draft, len_draft = self.draft_model.prefill(prompt_ids)
         p_target, len_target = self.target_model.prefill(prompt_ids)
-        assert p_draft == p_target, f"Prefill pending mismatch: {p_draft} vs {p_target}"
+        if p_draft != p_target:
+            raise ValueError(f"Prefill pending mismatch: {p_draft} vs {p_target}")
 
         pending_token = p_target
         emitted_tokens: List[int] = [pending_token]
@@ -124,7 +163,7 @@ class SpeculativeEngine:
 
         # Step 2: Speculative decoding loop
         while len(emitted_tokens) < max_new_tokens:
-            if pending_token == eos_token_id:
+            if eos_token_id is not None and eos_token_id >= 0 and pending_token == eos_token_id:
                 break
 
             # Bound draft length by remaining token budget
@@ -137,9 +176,11 @@ class SpeculativeEngine:
             draft_tokens, snapshots = self.draft_model.propose(pending_token, k=current_k)
             total_drafted += len(draft_tokens)
 
-            # Target verifies candidate sequence [p, d1..dk]
+            # Target verifies candidate sequence [p, d1..dk] using this engine's verification mode
             verif_res: VerificationResult = self.target_model.verify_draft(
-                pending_token, draft_tokens
+                pending_token,
+                draft_tokens,
+                use_fast_multitoken=self.use_fast_multitoken,
             )
             total_accepted += verif_res.n_accepted
 
@@ -217,6 +258,10 @@ class NaiveSpeculativeEngine:
         target_model: TargetModel,
         k: int = 4,
     ) -> None:
+        if k < 1:
+            raise ValueError(f"k must be >= 1, got {k}")
+        _validate_tokenizer_parity(draft_model, target_model)
+
         self.draft_model = draft_model
         self.target_model = target_model
         self.k = k
@@ -231,7 +276,25 @@ class NaiveSpeculativeEngine:
         eos_token_id: Optional[int] = None,
     ) -> SpeculativeGenerationResult:
         """Run naive speculative decoding recomputing full context each round."""
+        if max_new_tokens < 0:
+            raise ValueError(f"max_new_tokens must be >= 0, got {max_new_tokens}")
         active_k = k if k is not None else self.k
+        if active_k < 1:
+            raise ValueError(f"k must be >= 1, got {active_k}")
+
+        if max_new_tokens == 0:
+            return SpeculativeGenerationResult(
+                token_ids=[],
+                text="",
+                acceptance_rate=0.0,
+                mean_accepted_per_round=0.0,
+                total_drafted_tokens=0,
+                total_accepted_tokens=0,
+                num_rounds=0,
+                elapsed_time_sec=0.0,
+                tokens_per_sec=0.0,
+            )
+
         if eos_token_id is None:
             eos_token_id = self.tokenizer.eos_token_id
 

@@ -109,6 +109,11 @@ class TargetModel:
 
         Generates max_new_tokens tokens using recurrent state caching.
         """
+        if max_new_tokens < 0:
+            raise ValueError(f"max_new_tokens must be >= 0, got {max_new_tokens}")
+        if max_new_tokens == 0:
+            return []
+
         prompt_ids = prompt_ids.to(self.device)
         pending, _ = self.prefill(prompt_ids)
         generated = [pending]
@@ -119,6 +124,8 @@ class TargetModel:
 
         with torch.no_grad():
             for _ in range(max_new_tokens - 1):
+                if target_eos is not None and target_eos >= 0 and curr_token == target_eos:
+                    break
                 input_t = torch.tensor([[curr_token]], device=self.device, dtype=torch.long)
                 cache_pos = torch.tensor([pos], device=self.device, dtype=torch.long)
 
@@ -135,9 +142,6 @@ class TargetModel:
                 generated.append(next_tok)
                 curr_token = next_tok
 
-                if target_eos is not None and target_eos >= 0 and curr_token == target_eos:
-                    break
-
         return generated
 
     def generate_naive_reference(
@@ -151,6 +155,11 @@ class TargetModel:
         At every step, feeds the entire token sequence accumulated so far without any
         persistent cache. Serves as the ground-truth reference for exact greedy equivalence.
         """
+        if max_new_tokens < 0:
+            raise ValueError(f"max_new_tokens must be >= 0, got {max_new_tokens}")
+        if max_new_tokens == 0:
+            return []
+
         prompt_ids = prompt_ids.to(self.device)
         full_ids = prompt_ids.clone()
         pending = int(prompt_ids[0, -1].item())
@@ -159,6 +168,8 @@ class TargetModel:
 
         with torch.no_grad():
             for _ in range(max_new_tokens - 1):
+                if target_eos is not None and target_eos >= 0 and generated[-1] == target_eos:
+                    break
                 out = self.model(full_ids, use_cache=False)
                 next_tok = int(out.logits[0, -1].argmax().item())
                 generated.append(next_tok)
@@ -175,6 +186,7 @@ class TargetModel:
         self,
         pending_token: int,
         draft_tokens: List[int],
+        use_fast_multitoken: Optional[bool] = None,
     ) -> VerificationResult:
         """Verify proposed draft tokens using the active target cache."""
         if self.cache is None:
@@ -185,6 +197,7 @@ class TargetModel:
             draft_tokens=draft_tokens,
             target_cache=self.cache,
             current_seq_len=self.current_seq_len,
+            use_fast_multitoken=use_fast_multitoken,
         )
 
         # Update target sequence length

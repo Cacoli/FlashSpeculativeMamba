@@ -277,3 +277,88 @@ def test_fp16_near_tie_divergence_diagnostics() -> None:
 
     # The logit margin between top-1 and top-2 is <= 0.02 (within 1 ULP in FP16 at magnitude 21)
     assert margin <= 0.02, f"Expected near-tie logit margin, got {margin}"
+
+
+def test_shared_target_engines_do_not_clobber_mode() -> None:
+    """Verify two SpeculativeEngines sharing one TargetModel preserve independent verification modes."""
+    draft = DraftModel(model_id=DRAFT_MODEL_ID)
+    target = TargetModel(model_id=TEST_TARGET_ID, use_fast_multitoken=True)
+
+    fast_engine = SpeculativeEngine(draft, target, k=4, use_fast_multitoken=True)
+    seq_engine = SpeculativeEngine(draft, target, k=4, use_fast_multitoken=False)
+
+    assert fast_engine.use_fast_multitoken is True
+    assert seq_engine.use_fast_multitoken is False
+    assert target.verifier.use_fast_multitoken is True
+
+
+def test_speculative_engine_k3_matches_greedy() -> None:
+    """Regression test for k=3 (seq_len=4 == conv_kernel_size) not triggering prefill branch on active cache."""
+    draft = DraftModel(model_id=DRAFT_MODEL_ID)
+    target = TargetModel(model_id=TEST_TARGET_ID, use_fast_multitoken=True)
+    prompt = "The quick brown fox jumps over the lazy dog"
+    prompt_ids = target.tokenizer(prompt, return_tensors="pt").input_ids
+
+    target_tokens = target.generate_greedy(prompt_ids, max_new_tokens=20)
+    engine = SpeculativeEngine(draft, target, k=3, use_fast_multitoken=True)
+    spec_res = engine.generate(prompt_ids, max_new_tokens=20, k=3)
+
+    assert spec_res.token_ids == target_tokens
+
+
+def test_sequential_mode_partial_accept_uses_no_multitoken_calls() -> None:
+    """Verify sequential mode steps token-by-token on partial acceptance without multi-token replay."""
+    target = TargetModel(model_id=TEST_TARGET_ID, use_fast_multitoken=False)
+    prompt = "The quick brown fox jumps over the lazy dog"
+    prompt_ids = target.tokenizer(prompt, return_tensors="pt").input_ids
+
+    p, _ = target.prefill(prompt_ids)
+    # Grab true first greedy token, then force mismatch at second token
+    snap = snapshot_cache(target.cache)
+    greedy_seq = target.generate_greedy(prompt_ids, max_new_tokens=5)
+    restore_cache(target.cache, snap)
+
+    forced_draft = [greedy_seq[1], (greedy_seq[2] + 1) % len(target.tokenizer), greedy_seq[3]]
+
+    seen_seq_lens = []
+    orig_model_call = target.model.forward
+
+    def spy_forward(*args, **kwargs):
+        input_ids = args[0] if args else kwargs["input_ids"]
+        seen_seq_lens.append(int(input_ids.shape[1]))
+        return orig_model_call(*args, **kwargs)
+
+    target.model.forward = spy_forward
+    try:
+        res = target.verify_draft(p, forced_draft, use_fast_multitoken=False)
+    finally:
+        target.model.forward = orig_model_call
+
+    assert res.n_accepted == 1
+    assert res.accepted_tokens == [greedy_seq[1]]
+    assert res.next_pending_token == greedy_seq[2]
+    assert all(seq_len == 1 for seq_len in seen_seq_lens), f"Expected only single-token steps, saw {seen_seq_lens}"
+
+
+def test_tokenizer_mismatch_fails_loudly() -> None:
+    """Verify SpeculativeEngine fails loudly if draft and target tokenizers differ."""
+    from types import SimpleNamespace
+
+    class _DummyTokenizer:
+        def __init__(self, size: int) -> None:
+            self._size = size
+            self.eos_token_id = 0
+            self.bos_token_id = 0
+            self.pad_token_id = 0
+
+        def __len__(self) -> int:
+            return self._size
+
+        def get_vocab(self) -> dict:
+            return {"a": 0}
+
+    fake_draft = SimpleNamespace(tokenizer=_DummyTokenizer(10))
+    fake_target = SimpleNamespace(tokenizer=_DummyTokenizer(20))
+
+    with pytest.raises(ValueError, match="Tokenizer vocab size mismatch"):
+        SpeculativeEngine(fake_draft, fake_target, k=4)  # type: ignore[arg-type]

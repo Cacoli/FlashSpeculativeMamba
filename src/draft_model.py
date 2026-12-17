@@ -181,17 +181,26 @@ class DraftModel:
         self,
         prompt_ids: torch.Tensor,
         max_new_tokens: int,
+        eos_token_id: Optional[int] = None,
     ) -> List[int]:
         """Greedy autoregressive generation baseline for draft model."""
+        if max_new_tokens < 0:
+            raise ValueError(f"max_new_tokens must be >= 0, got {max_new_tokens}")
+        if max_new_tokens == 0:
+            return []
+
         prompt_ids = prompt_ids.to(self.device)
         pending, _ = self.prefill(prompt_ids)
         generated = [pending]
 
         curr_token = pending
         pos = self.current_seq_len
+        target_eos = self.tokenizer.eos_token_id if eos_token_id is None else eos_token_id
 
         with torch.no_grad():
             for _ in range(max_new_tokens - 1):
+                if target_eos is not None and target_eos >= 0 and curr_token == target_eos:
+                    break
                 input_t = torch.tensor([[curr_token]], device=self.device, dtype=torch.long)
                 cache_pos = torch.tensor([pos], device=self.device, dtype=torch.long)
 
@@ -207,8 +216,5 @@ class DraftModel:
                 next_tok = int(out.logits[0, -1].argmax().item())
                 generated.append(next_tok)
                 curr_token = next_tok
-
-                if curr_token == self.tokenizer.eos_token_id:
-                    break
 
         return generated

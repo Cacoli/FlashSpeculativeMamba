@@ -69,12 +69,14 @@ def apply_mamba_fast_multitoken_patch() -> None:
 
         if cache_params is not None:
             ssm_state = cache_params.ssm_states[self.layer_idx].clone().to(hidden_states.device)
-            if (
+            is_prefill = (
                 cache_position is not None
+                and int(cache_position[0].item()) == 0
                 and cache_position.shape[0] == self.conv_kernel_size
                 and seq_len >= self.conv_kernel_size
-            ):
-                # Prefill branch
+            )
+            if is_prefill:
+                # Prefill branch (only at cache_position[0] == 0)
                 conv_state = F.pad(
                     hidden_states, (self.conv_kernel_size - hidden_states.shape[-1], 0)
                 )
@@ -189,6 +191,7 @@ class TargetVerifier:
         draft_tokens: List[int],
         target_cache: MambaCache,
         current_seq_len: int,
+        use_fast_multitoken: Optional[bool] = None,
     ) -> VerificationResult:
         """Verify proposed draft tokens against target model logits.
 
@@ -197,6 +200,7 @@ class TargetVerifier:
             draft_tokens: List of k token IDs proposed by the draft model.
             target_cache: Active MambaCache of the target model (mutated in-place to correct end-of-round state).
             current_seq_len: Total number of tokens processed into target_cache so far.
+            use_fast_multitoken: Optional per-call override for fast vs. sequential verification.
 
         Returns:
             VerificationResult detailing accepted tokens, correction/bonus token, and count.
@@ -205,15 +209,18 @@ class TargetVerifier:
         if k == 0:
             raise ValueError("Draft tokens list must contain at least 1 token.")
 
+        active_fast = self.use_fast_multitoken if use_fast_multitoken is None else use_fast_multitoken
+        if active_fast:
+            apply_mamba_fast_multitoken_patch()
+
         candidate_ids = [pending_token] + draft_tokens
         cand_tensor = torch.tensor(
             [candidate_ids], device=self.device, dtype=torch.long
         )  # [1, k+1]
 
-        # Snapshot T0 before verification forward pass
-        snapshot_t0 = snapshot_cache(target_cache)
-
-        if self.use_fast_multitoken:
+        if active_fast:
+            # Snapshot T0 before multi-token verification forward pass
+            snapshot_t0 = snapshot_cache(target_cache)
             cache_pos = torch.arange(
                 current_seq_len, current_seq_len + k + 1, device=self.device
             )
@@ -225,54 +232,23 @@ class TargetVerifier:
                     use_cache=True,
                 )
             logits = outputs.logits  # [1, k+1, vocab_size]
-        else:
-            # Sequential fallback verification
-            logits_list = []
-            pos = current_seq_len
-            with torch.no_grad():
-                for i in range(k + 1):
-                    tok = cand_tensor[:, i : i + 1]
-                    out_step = self.model(
-                        tok,
-                        cache_params=target_cache,
-                        cache_position=torch.tensor([pos], device=self.device),
-                        use_cache=True,
-                    )
-                    logits_list.append(out_step.logits)
-                    pos += 1
-            logits = torch.cat(logits_list, dim=1)  # [1, k+1, vocab_size]
 
-        # Determine acceptance
-        # logits[0, j] is the target model's prediction for candidate_ids[j+1]
-        # candidate_ids[0] = p -> logits[0] predicts d1 (draft_tokens[0])
-        # candidate_ids[1] = d1 -> logits[1] predicts d2 (draft_tokens[1])
-        # candidate_ids[k] = dk -> logits[k] predicts bonus token p'
-        n_accepted = 0
-        accepted_tokens: List[int] = []
+            n_accepted = 0
+            accepted_tokens: List[int] = []
+            for j in range(k):
+                pred_token = int(logits[0, j].argmax().item())
+                expected_draft = draft_tokens[j]
+                if pred_token == expected_draft:
+                    n_accepted += 1
+                    accepted_tokens.append(expected_draft)
+                else:
+                    break
 
-        for j in range(k):
-            pred_token = int(logits[0, j].argmax().item())
-            expected_draft = draft_tokens[j]
-            if pred_token == expected_draft:
-                n_accepted += 1
-                accepted_tokens.append(expected_draft)
-            else:
-                # First mismatch encountered
-                break
+            next_pending_token = int(logits[0, n_accepted].argmax().item())
+            bonus_token_awarded = n_accepted == k
 
-        # Next pending token p'
-        # If n == k: p' = argmax(logits[k]) (bonus token)
-        # If n < k: p' = argmax(logits[n]) (correction token replacing draft_tokens[n])
-        next_pending_token = int(logits[0, n_accepted].argmax().item())
-        bonus_token_awarded = n_accepted == k
-
-        # State management per SPEC.md:
-        # - n == k: Target state is already at the end of [p, d1..dk], perfectly up to date!
-        # - n < k: Target state in target_cache advanced through all k+1 tokens. We must restore T0
-        #          and replay [p, d1..dn] so target state is exactly up to date before p'.
-        if not bonus_token_awarded:
-            restore_cache(target_cache, snapshot_t0)
-            if n_accepted + 1 > 0:
+            if not bonus_token_awarded:
+                restore_cache(target_cache, snapshot_t0)
                 replay_ids = candidate_ids[: n_accepted + 1]  # [p, d1, ..., dn]
                 replay_tensor = torch.tensor(
                     [replay_ids], device=self.device, dtype=torch.long
@@ -289,6 +265,34 @@ class TargetVerifier:
                         cache_position=replay_pos,
                         use_cache=True,
                     )
+        else:
+            # Sequential single-token verification: stop at the first mismatch so
+            # target_cache is already at the exact prefix state with zero rollback/replay.
+            n_accepted = 0
+            accepted_tokens = []
+            next_pending_token = -1
+            pos = current_seq_len
+
+            with torch.no_grad():
+                for i in range(k + 1):
+                    tok = cand_tensor[:, i : i + 1]
+                    out_step = self.model(
+                        tok,
+                        cache_params=target_cache,
+                        cache_position=torch.tensor([pos], device=self.device, dtype=torch.long),
+                        use_cache=True,
+                    )
+                    pos += 1
+                    pred_token = int(out_step.logits[0, -1].argmax().item())
+
+                    if i < k and pred_token == draft_tokens[i]:
+                        n_accepted += 1
+                        accepted_tokens.append(draft_tokens[i])
+                    else:
+                        next_pending_token = pred_token
+                        break
+
+            bonus_token_awarded = n_accepted == k
 
         return VerificationResult(
             accepted_tokens=accepted_tokens,
